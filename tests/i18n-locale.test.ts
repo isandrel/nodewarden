@@ -29,4 +29,6 @@ test('every supported non-English browser language remains recognized', () => {
   assert.equal(resolveLocalePreference(null, ['fr-FR']), 'fr');
   assert.equal(resolveLocalePreference(null, ['it-IT']), 'it');
   assert.equal(resolveLocalePreference(null, ['sv-SE']), 'sv');
+  assert.equal(resolveLocalePreference(null, ['ja-JP']), 'ja');
+  assert.equal(resolveLocalePreference(null, ['ar-EG']), 'ar');
 });
