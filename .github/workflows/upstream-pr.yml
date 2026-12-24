@@ -6,8 +6,6 @@ name: Upstream update PR
 on:
   schedule:
     - cron: "0 16 * * 1"
-  push:
-    branches: [claude/upstream-pr-workflow]
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -52,7 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'dependabot/npm_and_yarn/npm-minor-and-patch-1083ecc780' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
         run: |
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "$UPSTREAM_REF"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
@@ -104,6 +102,7 @@ jobs:
   test:
     name: Test the merged code
     needs: merge
+    if: needs.merge.outputs.branch != '' && needs.merge.outputs.conflicts == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -116,7 +115,7 @@ jobs:
     steps:
       - name: Export the merged code
         env:
-          BRANCH: custom
+          BRANCH: ${{ needs.merge.outputs.branch }}
         run: |
           git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY.git" repo
           mkdir src
