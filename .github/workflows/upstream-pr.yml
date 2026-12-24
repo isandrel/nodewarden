@@ -42,6 +42,7 @@ jobs:
       head: ${{ steps.merge.outputs.head }}
       conflicts: ${{ steps.merge.outputs.conflicts }}
       schema: ${{ steps.merge.outputs.schema }}
+      skipped: ${{ steps.merge.outputs.skipped }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
@@ -54,7 +55,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'trial-upstream' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'trial-wf' }}
         run: |
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "$UPSTREAM_REF"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
@@ -74,18 +75,23 @@ jobs:
           git switch -c "$branch"
           base_sha=$(git merge-base "$BASE" "$sha")
           schema=$(git diff --name-only "$base_sha" "$sha" -- migrations '*schema*' | tr '\n' ' ')
-          conflicts=""
-          if ! git merge --no-edit -m "🔀 merge(upstream): sync ${sha:0:7}" "$sha"; then
-            conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
-            [ -n "$conflicts" ] || exit 1
+          git merge --no-commit --no-ff "$sha" || git rev-parse --quiet --verify MERGE_HEAD
+          # Keep our own workflow files: the built-in token may not push upstream's changes to them,
+          # and upstream should not decide what runs with this repository's secrets.
+          skipped=$(git diff --name-only "$base_sha" "$sha" -- .github/workflows | tr '\n' ' ')
+          git rm -rfq .github/workflows
+          git checkout HEAD -- .github/workflows
+          conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+          if [ -z "$conflicts" ]; then
+            git commit -m "🔀 merge(upstream): sync ${sha:0:7}"
+          else
             # Push upstream as it is, so GitHub itself shows the conflict and blocks merging.
-            git merge --abort
             git reset --hard "$sha"
           fi
 
           gh auth setup-git
           if ! git push "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"; then
-            echo "::error::Push refused. If upstream changed .github/workflows, the built-in token may not push it: merge upstream $sha into a branch from $BASE by hand."
+            echo "::error::Could not push upstream ${sha:0:7}. Merge it into a branch from $BASE by hand. Conflicts: ${conflicts:-none}"
             exit 1
           fi
           {
@@ -94,6 +100,7 @@ jobs:
             echo "head=$(git rev-parse HEAD)"
             echo "conflicts=$conflicts"
             echo "schema=$schema"
+            echo "skipped=$skipped"
           } >> "$GITHUB_OUTPUT"
 
   # Upstream's code runs only inside a container that gets no token. On the runner itself it
@@ -177,6 +184,7 @@ jobs:
           HEAD_SHA: ${{ needs.merge.outputs.head }}
           CONFLICTS: ${{ needs.merge.outputs.conflicts }}
           SCHEMA: ${{ needs.merge.outputs.schema }}
+          SKIPPED: ${{ needs.merge.outputs.skipped }}
           TESTS: ${{ needs.test.outputs.tests }}
           AUDIT: ${{ needs.test.outputs.audit }}
           RESULT: ${{ needs.test.result }}
@@ -192,6 +200,7 @@ jobs:
 
           - $result
           - Database schema files changed: ${SCHEMA:-none}
+          - Upstream workflow changes left out: ${SKIPPED:-none}
 
           **Merged is not live.** The automatic merge does not deploy, but the next push to \`$BASE\` does. Back up D1 and R2 and check the restore first.
           BODY
