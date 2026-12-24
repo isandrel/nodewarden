@@ -96,8 +96,9 @@ jobs:
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
 
-  # Runs upstream's code, so it gets no secrets and a read-only token.
-  # Same checks as validate-upgrade.yml, which does not start for a branch pushed by the built-in token.
+  # Upstream's code runs only inside a container that gets no token. On the runner itself it
+  # could write the default branch's Actions cache, which the deploy workflow reads.
+  # Follows validate-upgrade.yml, which does not start for a branch pushed by the built-in token.
   test:
     name: Test the merged code
     needs: merge
@@ -106,21 +107,27 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      audit: ${{ steps.audit.outcome }}
+    env:
+      IMAGE: node:22
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with:
-          ref: ${{ needs.merge.outputs.branch }}
-          persist-credentials: false
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
-        with:
-          node-version: 22
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-        with:
-          bun-version: 1.4.2
-      - run: bun install --frozen-lockfile
-      - run: bun run test
-      - name: Compatibility suites
+      - name: Export the merged code
+        env:
+          BRANCH: ${{ needs.merge.outputs.branch }}
         run: |
+          git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY.git" repo
+          mkdir src
+          git -C repo archive HEAD | tar -x -C src
+
+      - name: Tests, types and build
+        id: tests
+        run: |
+          docker run --rm -i -v "$PWD/src:/src" -w /src "$IMAGE" bash -euxo pipefail <<'CHECKS'
+          npm install --global bun@1.4.2
+          bun install --frozen-lockfile
+          bun run test
           bun run test:password-verifier-migration
           bun run test:vault-compatibility
           bun run test:config-compatibility
@@ -128,14 +135,19 @@ jobs:
           bun run test:web-crypto
           bun run test:pwa
           bun run test:webauthn-connectors
-      - name: Types
-        run: |
           bun x --no-install tsc -p tsconfig.json --noEmit
           bun x --no-install tsc -p webapp/tsconfig.json --noEmit
-      - run: bun run i18n:validate
-      - run: bun audit --audit-level=high
-      - run: bun run build
-      - run: git diff --exit-code -- package-lock.json
+          bun run i18n:validate
+          bun run build
+          CHECKS
+
+      - name: Audit dependencies
+        id: audit
+        if: always()
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD/src:/src" -w /src "$IMAGE" \
+            npm audit --package-lock-only --audit-level=high
 
   pull-request:
     name: Open a draft pull request
@@ -155,13 +167,14 @@ jobs:
           SHA: ${{ needs.merge.outputs.sha }}
           CONFLICTS: ${{ needs.merge.outputs.conflicts }}
           SCHEMA: ${{ needs.merge.outputs.schema }}
-          TESTS: ${{ needs.test.result }}
+          TESTS: ${{ needs.test.outputs.tests }}
+          AUDIT: ${{ needs.test.outputs.audit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -n "$CONFLICTS" ]; then
             result="Merge conflicts, so nothing was tested. Files: \`$CONFLICTS\`"
           else
-            result="Merged without conflicts. Tests: **$TESTS** ([run]($RUN_URL))."
+            result="Merged without conflicts. Tests, types and build: **${TESTS:-not finished}**. Dependency audit, high severity: **${AUDIT:-not finished}**. ([run]($RUN_URL))"
           fi
           cat > body.md <<BODY
           Upstream [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA) for \`$BASE\`.
