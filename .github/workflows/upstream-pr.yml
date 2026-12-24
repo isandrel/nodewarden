@@ -1,0 +1,219 @@
+# Fork-only file. Kept on `main` because schedules run only from the default branch.
+# Merges a clean, tested upstream update into `custom` by itself. It does not deploy: a merge made
+# with the built-in token starts no push workflow, so the live vault waits for a backup and a real push.
+# Never give the merge a personal token, or it would deploy.
+name: Upstream update
+
+on:
+  schedule:
+    - cron: "0 16 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream branch or tag to merge"
+        required: false
+        default: "main"
+        type: string
+
+concurrency:
+  group: upstream-update
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  UPSTREAM: shuaiplus/nodewarden
+  BASE: custom
+
+jobs:
+  merge:
+    name: Merge upstream on a new branch
+    if: github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      branch: ${{ steps.merge.outputs.branch }}
+      sha: ${{ steps.merge.outputs.sha }}
+      head: ${{ steps.merge.outputs.head }}
+      conflicts: ${{ steps.merge.outputs.conflicts }}
+      schema: ${{ steps.merge.outputs.schema }}
+      skipped: ${{ steps.merge.outputs.skipped }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge and push
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+        run: |
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "$UPSTREAM_REF"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if git merge-base --is-ancestor "$sha" HEAD; then
+            echo "\`$BASE\` already contains upstream $sha." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="sync-upstream-${sha:0:7}"
+          if [ -n "$(gh pr list --base "$BASE" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "::error::The pull request for upstream ${sha:0:7} is still open and needs a fix."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          base_sha=$(git merge-base "$BASE" "$sha")
+          schema=$(git diff --name-only "$base_sha" "$sha" -- migrations '*schema*' | tr '\n' ' ')
+          git merge --no-commit --no-ff "$sha" || git rev-parse --quiet --verify MERGE_HEAD
+          # Keep our own workflow files: the built-in token may not push upstream's changes to them,
+          # and upstream should not decide what runs with this repository's secrets.
+          skipped=$(git diff --name-only "$base_sha" "$sha" -- .github/workflows | tr '\n' ' ')
+          git rm -rfq .github/workflows
+          git checkout HEAD -- .github/workflows
+          conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+          if [ -z "$conflicts" ]; then
+            git commit -m "🔀 merge(upstream): sync ${sha:0:7}"
+          else
+            # Push upstream as it is, so GitHub itself shows the conflict and blocks merging.
+            git reset --hard "$sha"
+          fi
+
+          gh auth setup-git
+          if ! git push "https://github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"; then
+            echo "::error::Could not push upstream ${sha:0:7}. Merge it into a branch from $BASE by hand. Conflicts: ${conflicts:-none}"
+            exit 1
+          fi
+          {
+            echo "branch=$branch"
+            echo "sha=$sha"
+            echo "head=$(git rev-parse HEAD)"
+            echo "conflicts=$conflicts"
+            echo "schema=$schema"
+            echo "skipped=$skipped"
+          } >> "$GITHUB_OUTPUT"
+
+  # Upstream's code runs only inside a container that gets no token. On the runner itself it
+  # could write the default branch's Actions cache, which the deploy workflow reads.
+  # Follows validate-upgrade.yml, which does not start for a branch pushed by the built-in token.
+  test:
+    name: Test the merged code
+    needs: merge
+    if: needs.merge.outputs.branch != '' && needs.merge.outputs.conflicts == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tests: ${{ steps.tests.outcome }}
+      audit: ${{ steps.audit.outcome }}
+    env:
+      IMAGE: node:22
+    steps:
+      - name: Export the merged code
+        env:
+          HEAD_SHA: ${{ needs.merge.outputs.head }}
+        run: |
+          git init --quiet repo
+          git -C repo fetch --quiet --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$HEAD_SHA" "refs/heads/$BASE:base"
+          mkdir -p src audit/new audit/old
+          git -C repo archive "$HEAD_SHA" | tar -x -C src
+          git -C repo archive "$HEAD_SHA" package.json package-lock.json | tar -x -C audit/new
+          git -C repo archive base package.json package-lock.json | tar -x -C audit/old
+
+      - name: Tests, types and build
+        id: tests
+        run: |
+          docker run --rm -i -v "$PWD/src:/src" -w /src "$IMAGE" bash -euxo pipefail <<'CHECKS'
+          npm install --global bun@1.4.2
+          bun install --frozen-lockfile
+          bun run test
+          bun run test:password-verifier-migration
+          bun run test:vault-compatibility
+          bun run test:config-compatibility
+          bun run test:generator-compatibility
+          bun run test:web-crypto
+          bun run test:pwa
+          bun run test:webauthn-connectors
+          bun x --no-install tsc -p tsconfig.json --noEmit
+          bun x --no-install tsc -p webapp/tsconfig.json --noEmit
+          bun run i18n:validate
+          bun run build
+          CHECKS
+
+      # Only advisories that the update adds count: old ones would block every update for ever.
+      - name: Audit new dependencies
+        id: audit
+        if: always()
+        run: |
+          for side in old new; do
+            docker run --rm -v "$PWD/audit/$side:/src:ro" -w /src "$IMAGE" \
+              npm audit --package-lock-only --json > "$side.json" || true
+            jq -r 'if .vulnerabilities then .vulnerabilities[].via[] | objects | select(.severity == "high" or .severity == "critical") | .url
+                   else error("npm audit gave no result") end' "$side.json" | sort -u > "$side.txt"
+          done
+          comm -13 old.txt new.txt | tee added.txt
+          [ ! -s added.txt ]
+
+  land:
+    name: Open the pull request and merge it
+    needs: [merge, test]
+    if: always() && needs.merge.outputs.branch != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Open and merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.merge.outputs.branch }}
+          SHA: ${{ needs.merge.outputs.sha }}
+          HEAD_SHA: ${{ needs.merge.outputs.head }}
+          CONFLICTS: ${{ needs.merge.outputs.conflicts }}
+          SCHEMA: ${{ needs.merge.outputs.schema }}
+          SKIPPED: ${{ needs.merge.outputs.skipped }}
+          TESTS: ${{ needs.test.outputs.tests }}
+          AUDIT: ${{ needs.test.outputs.audit }}
+          RESULT: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$CONFLICTS" ]; then
+            result="Merge conflicts, so nothing was tested. Files: \`$CONFLICTS\`"
+          else
+            result="Merged without conflicts. Tests, types and build: **${TESTS:-not finished}**. No new high severity advisories: **${AUDIT:-not finished}**. ([run]($RUN_URL))"
+          fi
+          cat > body.md <<BODY
+          Upstream [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA) for \`$BASE\`.
+
+          - $result
+          - Database schema files changed: ${SCHEMA:-none}
+          - Upstream workflow changes left out: ${SKIPPED:-none}
+
+          **Merged is not live.** The automatic merge does not deploy, but the next push to \`$BASE\` does. Back up D1 and R2 and check the restore first.
+          BODY
+          old=$(gh pr list --base "$BASE" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync-upstream-")) | .number')
+          draft=()
+          [ "$RESULT" = success ] || draft=(--draft)
+          url=$(gh pr create "${draft[@]}" --base "$BASE" --head "$BRANCH" \
+            --title "🔀 merge(upstream): sync ${SHA:0:7}" --body-file body.md)
+          for number in $old; do
+            gh pr close "$number" --comment "Replaced by $url, which has newer upstream commits. The branch is kept."
+          done
+          if [ "$RESULT" != success ]; then
+            echo "::error::Not merged, needs a fix: $url"
+            exit 1
+          fi
+          gh pr merge "$url" --merge --match-head-commit "$HEAD_SHA" --delete-branch
+          echo "Merged into \`$BASE\`, not live yet: $url" >> "$GITHUB_STEP_SUMMARY"
