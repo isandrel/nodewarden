@@ -21,11 +21,16 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           gh auth setup-git
           url="https://github.com/$GITHUB_REPOSITORY.git"
-          git push "$url" HEAD:refs/heads/trial-out
-          git fetch "$url" trial-wf
-          git merge --no-commit --no-ff FETCH_HEAD || true
+          git switch -q -c up origin/main
+          sed -i "1i # trial $GITHUB_RUN_ID" .github/workflows/codeql.yml
+          echo "$GITHUB_RUN_ID" > TRIAL3.md
+          git add -A; git commit -qm "🧪 test: workflow change made on the runner"
+          up=$(git rev-parse HEAD)
+          git switch -q trial-base
+          git merge --no-commit --no-ff "$up" || true
           git checkout HEAD -- .github/workflows
           git commit -m "🧪 test: merge without workflow files"
           git diff --stat HEAD^1 HEAD
-          git push "$url" HEAD:refs/heads/trial-out && echo KEPT_OK
-          git push "$url" FETCH_HEAD:refs/heads/trial-out2 && echo RAW_OK
+          git push "$url" "$up:refs/heads/trial-out3" && echo RAW_OK || echo RAW_REFUSED
+          git push "$url" HEAD:refs/heads/trial-out4 && echo KEPT_NEW_OK || echo KEPT_NEW_REFUSED
+          git push "$url" HEAD:refs/heads/trial-base && echo KEPT_UPDATE_OK || echo KEPT_UPDATE_REFUSED
