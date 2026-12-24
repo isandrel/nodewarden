@@ -7,6 +7,8 @@ name: Upstream update
 on:
   schedule:
     - cron: "0 16 * * 1"
+  push:
+    branches: [claude/upstream-pr-workflow]
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -22,8 +24,8 @@ concurrency:
 permissions: {}
 
 env:
-  UPSTREAM: shuaiplus/nodewarden
-  BASE: custom
+  UPSTREAM: isandrel/nodewarden
+  BASE: trial-base
 
 jobs:
   merge:
@@ -52,7 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'trial-upstream' }}
         run: |
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "$UPSTREAM_REF"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
