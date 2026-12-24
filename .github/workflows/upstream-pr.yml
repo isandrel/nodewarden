@@ -7,8 +7,6 @@ name: Upstream update
 on:
   schedule:
     - cron: "0 16 * * 1"
-  push:
-    branches: [claude/upstream-pr-workflow]
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -25,7 +23,7 @@ permissions: {}
 
 env:
   UPSTREAM: shuaiplus/nodewarden
-  BASE: trial-base
+  BASE: custom
 
 jobs:
   merge:
@@ -55,7 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'dependabot/npm_and_yarn/preact-11.0.1' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
         run: |
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "$UPSTREAM_REF"
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
