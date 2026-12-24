@@ -1,7 +1,8 @@
 # Fork-only file. Kept on `main` because schedules run only from the default branch.
-# It never merges and never deploys: pushing to `custom` deploys the live vault,
-# so the result is always a draft pull request.
-name: Upstream update PR
+# Merges a clean, tested upstream update into `custom` by itself. It does not deploy: a merge made
+# with the built-in token starts no push workflow, so the live vault waits for a backup and a real push.
+# Never give the merge a personal token, or it would deploy.
+name: Upstream update
 
 on:
   schedule:
@@ -15,7 +16,7 @@ on:
         type: string
 
 concurrency:
-  group: upstream-update-pr
+  group: upstream-update
   cancel-in-progress: false
 
 permissions: {}
@@ -36,6 +37,7 @@ jobs:
     outputs:
       branch: ${{ steps.merge.outputs.branch }}
       sha: ${{ steps.merge.outputs.sha }}
+      head: ${{ steps.merge.outputs.head }}
       conflicts: ${{ steps.merge.outputs.conflicts }}
       schema: ${{ steps.merge.outputs.schema }}
     steps:
@@ -60,14 +62,9 @@ jobs:
           fi
 
           branch="sync-upstream-${sha:0:7}"
-          open=$(gh pr list --base "$BASE" --state open --json number,headRefName \
-            --jq '[.[] | select(.headRefName | startswith("sync-upstream-"))][0] // empty | "\(.number) \(.headRefName)"')
-          if [ -n "$open" ]; then
-            if [ "${open#* }" != "$branch" ]; then
-              gh pr comment "${open%% *}" --body "Upstream has moved on to \`$sha\`. Merge it into this branch before upgrading."
-            fi
-            echo "Pull request #${open%% *} is still open; no second one was made." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          if [ -n "$(gh pr list --base "$BASE" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            echo "::error::The pull request for upstream ${sha:0:7} is still open and needs a fix."
+            exit 1
           fi
 
           git config user.name "github-actions[bot]"
@@ -92,6 +89,7 @@ jobs:
           {
             echo "branch=$branch"
             echo "sha=$sha"
+            echo "head=$(git rev-parse HEAD)"
             echo "conflicts=$conflicts"
             echo "schema=$schema"
           } >> "$GITHUB_OUTPUT"
@@ -115,11 +113,14 @@ jobs:
     steps:
       - name: Export the merged code
         env:
-          BRANCH: ${{ needs.merge.outputs.branch }}
+          HEAD_SHA: ${{ needs.merge.outputs.head }}
         run: |
-          git clone --quiet --depth 1 --branch "$BRANCH" "https://github.com/$GITHUB_REPOSITORY.git" repo
-          mkdir src
-          git -C repo archive HEAD | tar -x -C src
+          git init --quiet repo
+          git -C repo fetch --quiet --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$HEAD_SHA" "refs/heads/$BASE:base"
+          mkdir -p src audit/new audit/old
+          git -C repo archive "$HEAD_SHA" | tar -x -C src
+          git -C repo archive "$HEAD_SHA" package.json package-lock.json | tar -x -C audit/new
+          git -C repo archive base package.json package-lock.json | tar -x -C audit/old
 
       - name: Tests, types and build
         id: tests
@@ -141,40 +142,48 @@ jobs:
           bun run build
           CHECKS
 
-      - name: Audit dependencies
+      # Only advisories that the update adds count: old ones would block every update for ever.
+      - name: Audit new dependencies
         id: audit
         if: always()
-        continue-on-error: true
         run: |
-          docker run --rm -v "$PWD/src:/src" -w /src "$IMAGE" \
-            npm audit --package-lock-only --audit-level=high
+          for side in old new; do
+            docker run --rm -v "$PWD/audit/$side:/src:ro" -w /src "$IMAGE" \
+              npm audit --package-lock-only --json > "$side.json" || true
+            jq -r 'if .vulnerabilities then .vulnerabilities[].via[] | objects | select(.severity == "high" or .severity == "critical") | .url
+                   else error("npm audit gave no result") end' "$side.json" | sort -u > "$side.txt"
+          done
+          comm -13 old.txt new.txt | tee added.txt
+          [ ! -s added.txt ]
 
-  pull-request:
-    name: Open a draft pull request
+  land:
+    name: Open the pull request and merge it
     needs: [merge, test]
     if: always() && needs.merge.outputs.branch != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
-      - name: Open the pull request
+      - name: Open and merge
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ needs.merge.outputs.branch }}
           SHA: ${{ needs.merge.outputs.sha }}
+          HEAD_SHA: ${{ needs.merge.outputs.head }}
           CONFLICTS: ${{ needs.merge.outputs.conflicts }}
           SCHEMA: ${{ needs.merge.outputs.schema }}
           TESTS: ${{ needs.test.outputs.tests }}
           AUDIT: ${{ needs.test.outputs.audit }}
+          RESULT: ${{ needs.test.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -n "$CONFLICTS" ]; then
             result="Merge conflicts, so nothing was tested. Files: \`$CONFLICTS\`"
           else
-            result="Merged without conflicts. Tests, types and build: **${TESTS:-not finished}**. Dependency audit, high severity: **${AUDIT:-not finished}**. ([run]($RUN_URL))"
+            result="Merged without conflicts. Tests, types and build: **${TESTS:-not finished}**. No new high severity advisories: **${AUDIT:-not finished}**. ([run]($RUN_URL))"
           fi
           cat > body.md <<BODY
           Upstream [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA) for \`$BASE\`.
@@ -182,7 +191,20 @@ jobs:
           - $result
           - Database schema files changed: ${SCHEMA:-none}
 
-          **Do not merge before a backup.** Merging into \`$BASE\` deploys to the live vault at once. Back up D1 and R2 and check the restore first, then mark this ready and merge with a merge commit.
+          **Merged is not live.** The automatic merge does not deploy, but the next push to \`$BASE\` does. Back up D1 and R2 and check the restore first.
           BODY
-          gh pr create --draft --base "$BASE" --head "$BRANCH" \
-            --title "🔀 merge(upstream): sync ${SHA:0:7}" --body-file body.md
+          old=$(gh pr list --base "$BASE" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync-upstream-")) | .number')
+          draft=()
+          [ "$RESULT" = success ] || draft=(--draft)
+          url=$(gh pr create "${draft[@]}" --base "$BASE" --head "$BRANCH" \
+            --title "🔀 merge(upstream): sync ${SHA:0:7}" --body-file body.md)
+          for number in $old; do
+            gh pr close "$number" --comment "Replaced by $url, which has newer upstream commits. The branch is kept."
+          done
+          if [ "$RESULT" != success ]; then
+            echo "::error::Not merged, needs a fix: $url"
+            exit 1
+          fi
+          gh pr merge "$url" --merge --match-head-commit "$HEAD_SHA" --delete-branch
+          echo "Merged into \`$BASE\`, not live yet: $url" >> "$GITHUB_STEP_SUMMARY"
